@@ -4005,81 +4005,98 @@ const bsAccounts = appState.accounts.filter(a =>
     }
 
     function renderBudgetAnalysis(year, month) {
-      const mStrKey = `${year}-${String(month + 1).padStart(2, '0')}`;
-      const startOfMonth = `${mStrKey}-01`;
-      const endOfMonth = new Date(year, month + 1, 0).toISOString().split('T')[0];
+  const mStrKey = `${year}-${String(month + 1).padStart(2, '0')}`;
+  const startOfMonth = `${mStrKey}-01`;
+  const endOfMonth = new Date(year, month + 1, 0).toISOString().split('T')[0];
 
-      const expenseAccounts = appState.accounts.filter(a => a.type === 'expense').map(a => a.name);
+  // 「当日」を基準に、実績を計上する上限日を決める。
+  // ・対象月が過去月 → 月末まで全て実績として計上
+  // ・対象月が当月 → 当日まで実績として計上
+  // ・対象月が未来月 → まだ実績は発生しないため、実質0件になる
+  const now = new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const actualCutoff = todayStr < endOfMonth ? todayStr : endOfMonth;
 
-      const analysisMap = {};
-      expenseAccounts.forEach(acc => {
-        analysisMap[acc] = {
-          totalBudget: 0,
-          actual: 0,
-          futureBudget: 0,
-          landing: 0,
-          diff: 0,
-          percent: 0,
-          isFixed: false
-        };
-      });
+  const expenseAccounts = appState.accounts.filter(a => a.type === 'expense').map(a => a.name);
 
-      // 固定費の算入 (月額全額)
-      if (appState.fixedCosts) {
-        appState.fixedCosts.forEach(fc => {
-          if (analysisMap[fc.account]) {
-            analysisMap[fc.account].totalBudget += fc.amount;
-            analysisMap[fc.account].isFixed = true;
-          }
-        });
+  const analysisMap = {};
+  expenseAccounts.forEach(acc => {
+    analysisMap[acc] = {
+      totalBudget: 0,
+      actual: 0,
+      futureBudget: 0,
+      landing: 0,
+      diff: 0,
+      percent: 0,
+      isFixed: false
+    };
+  });
+
+  // 固定費の算入 (月額全額)
+  if (appState.fixedCosts) {
+    appState.fixedCosts.forEach(fc => {
+      if (analysisMap[fc.account]) {
+        analysisMap[fc.account].totalBudget += fc.amount;
+        analysisMap[fc.account].isFixed = true;
       }
+    });
+  }
 
-      // 変動費（カレンダー予算）の算入
-      appState.budgets.forEach(b => {
-        if (b.date.startsWith(mStrKey) && analysisMap[b.account]) {
-          analysisMap[b.account].totalBudget += b.amount;
-          analysisMap[b.account].futureBudget += b.amount;
+  // 変動費（カレンダー予算）の算入。
+  // 予算総額(totalBudget)には月内の全予算を合算するが、
+  // futureBudget（着地予想に使う「今後の予定」）には
+  // 「翌日以降」に設定された分だけを合算する。
+  appState.budgets.forEach(b => {
+    if (b.date.startsWith(mStrKey) && analysisMap[b.account]) {
+      analysisMap[b.account].totalBudget += b.amount;
+      if (b.date > todayStr) {
+        analysisMap[b.account].futureBudget += b.amount;
+      }
+    }
+  });
+
+  // 実績：選択月のうち「当日まで」に実際に発生した金額のみを計上する
+  appState.journals.forEach(j => {
+    if (j.date >= startOfMonth && j.date <= actualCutoff) {
+      j.debits.forEach(d => {
+        if (analysisMap[d.account]) {
+          analysisMap[d.account].actual += d.amount;
         }
       });
-
-      // 実績 (選択月)
-      appState.journals.forEach(j => {
-        if (j.date >= startOfMonth && j.date <= endOfMonth) {
-          j.debits.forEach(d => {
-            if (analysisMap[d.account]) {
-              analysisMap[d.account].actual += d.amount;
-            }
-          });
-          j.credits.forEach(c => {
-            if (analysisMap[c.account]) {
-              analysisMap[c.account].actual -= c.amount;
-            }
-          });
+      j.credits.forEach(c => {
+        if (analysisMap[c.account]) {
+          analysisMap[c.account].actual -= c.amount;
         }
       });
+    }
+  });
 
-      let sumTotalBudget = 0;
-      let sumActual = 0;
-      let sumFutureBudget = 0;
-      let sumLanding = 0;
+  let sumTotalBudget = 0;
+  let sumActual = 0;
+  let sumFutureBudget = 0;
+  let sumLanding = 0;
 
-      expenseAccounts.forEach(acc => {
-        const item = analysisMap[acc];
-        if (item.isFixed) {
-          item.landing = Math.max(item.actual, item.totalBudget);
-          item.futureBudget = 0;
-        } else {
-          item.landing = item.actual + Math.max(0, item.futureBudget);
-        }
+  expenseAccounts.forEach(acc => {
+    const item = analysisMap[acc];
+    if (item.isFixed) {
+      // 固定費は日別の予算を持たないため、
+      // 「当日までの実績」と「月額予算」の大きい方を着地予想とする
+      item.landing = Math.max(item.actual, item.totalBudget);
+      item.futureBudget = 0;
+    } else {
+      // 変動費：当日までの実績 ＋ 翌日以降に設定されている予算の合計
+      item.landing = item.actual + item.futureBudget;
+    }
 
-        item.diff = item.landing - item.totalBudget;
-        item.percent = item.totalBudget > 0 ? (item.landing / item.totalBudget) * 100 : (item.landing > 0 ? 100 : 0);
+    // 予算とのズレ（金額・％）
+    item.diff = item.landing - item.totalBudget;
+    item.percent = item.totalBudget > 0 ? (item.landing / item.totalBudget) * 100 : (item.landing > 0 ? 100 : 0);
 
-        sumTotalBudget += item.totalBudget;
-        sumActual += item.actual;
-        sumFutureBudget += (item.isFixed ? 0 : item.futureBudget);
-        sumLanding += item.landing;
-      });
+    sumTotalBudget += item.totalBudget;
+    sumActual += item.actual;
+    sumFutureBudget += (item.isFixed ? 0 : item.futureBudget);
+    sumLanding += item.landing;
+  });
 
       const totalDiff = sumLanding - sumTotalBudget;
       const totalPercent = sumTotalBudget > 0 ? (sumLanding / sumTotalBudget) * 100 : 0;
