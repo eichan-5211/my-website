@@ -1968,17 +1968,32 @@
 
       if (unsubscribeFirestore) unsubscribeFirestore();
 
+      // 同期状態を初期化 (この時点の手元状態を基準にする)
+      kbResetSyncState();
+      kbBase = kbNormalize(appState);
+
       unsubscribeFirestore = db.collection('users').doc(uid).onSnapshot(doc => {
         if (doc.exists) {
           const data = doc.data();
           if (data && data.appState) {
-            appState = {
-              ...defaultInitialState,
-              ...data.appState
-            };
-            if (!appState.fixedCosts) appState.fixedCosts = [];
-            if (!appState.closedMonths) appState.closedMonths = [];
-            if (!appState.googleCalendarEvents) appState.googleCalendarEvents = {};
+            const remote = kbNormalize(data.appState);
+
+            // 前回送信できなかった変更があれば、手元に戻してから取り込む
+            if (!kbPendingChecked) {
+              kbPendingChecked = true;
+              const pending = kbLoadPending(uid);
+              if (pending) {
+                kbBase = pending.base;
+                appState = pending.local;
+              }
+            }
+
+            if (kbSaving) {
+              // 保存処理中は、保存完了後にまとめて取り込む
+              kbLatestRemote = remote;
+            } else {
+              kbApplyRemote(remote);
+            }
             // ローカルバックアップ
             localStorage.setItem(`KAKEIBO_BACKUP_${uid}`, JSON.stringify(appState));
           }
@@ -1995,6 +2010,7 @@
           } else {
             appState = JSON.parse(JSON.stringify(defaultInitialState));
           }
+          kbBase = kbNormalize(appState);
           document.getElementById('sync-status-indicator').textContent = '新規データ作成待機';
         }
         refreshAllViews();
@@ -2003,7 +2019,16 @@
         document.getElementById('sync-status-indicator').textContent = '同期エラー';
         const localBackup = localStorage.getItem(`KAKEIBO_BACKUP_${uid}`);
         if (localBackup) {
-          appState = JSON.parse(localBackup);
+          // バックアップを基準として扱い、以後の保存ではバックアップ以降の手元の変更だけを
+          // クラウド最新へ重ねる (バックアップ全体でクラウドを上書きしない)
+          const pending = kbLoadPending(uid);
+          if (pending) {
+            kbBase = pending.base;
+            appState = pending.local;
+          } else {
+            appState = JSON.parse(localBackup);
+            kbBase = kbNormalize(appState);
+          }
           refreshAllViews();
           alert("Firestoreへの接続でエラーが発生しました。ローカルバックアップを表示しています。");
         }
@@ -2013,6 +2038,7 @@
     async function logout() {
       if (!confirm('ログアウトしますか？')) return;
       if (unsubscribeFirestore) unsubscribeFirestore();
+      kbResetSyncState();
 
       if (isFirebaseAvailable && auth) {
         await auth.signOut();
@@ -2043,25 +2069,265 @@
       }
     }
 
+    // ==========================================
+    // 保存・同期の安全化 (3者マージ方式)
+    // ------------------------------------------
+    // 以前は保存のたびに手元の appState 全体でクラウドを丸ごと上書きしていたため、
+    // 古い画面(別端末・別タブ・スリープ明け)から保存すると、他で入れた仕訳が消えることがあった。
+    // ここでは「最後にクラウドと一致していた状態(kbBase)」「手元(appState)」「クラウド最新」の
+    // 3つを突き合わせ、手元で変えた部分だけをクラウド最新に重ねてトランザクションで保存する。
+    // ==========================================
+    let kbBase = null;            // 最後にクラウドと一致していた appState
+    let kbSaving = false;         // 保存処理の実行中フラグ
+    let kbSaveRequested = false;  // 保存要求の有無
+    let kbSavePromise = null;
+    let kbLatestRemote = null;    // 保存中に届いたクラウドの最新状態
+    let kbPendingChecked = false; // 未送信データの復元確認済みか
+    let kbRetryTimer = null;
+    let kbRetryDelay = 0;
+
+    // マージ時に「同じデータ」を判定するキー
+    const KB_KEYED_LISTS = {
+      journals: 'id', budgets: 'id', fixedCosts: 'id', templates: 'id',
+      accounts: 'name', closedMonths: 'month'
+    };
+    const KB_STRING_LISTS = ['items', 'tags'];
+    const KB_KEYED_OBJECTS = ['googleCalendarEvents'];
+
+    function kbClone(v) {
+      return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+    }
+
+    function kbNormalize(state) {
+      const s = { ...kbClone(defaultInitialState), ...kbClone(state || {}) };
+      if (!s.fixedCosts) s.fixedCosts = [];
+      if (!s.closedMonths) s.closedMonths = [];
+      if (!s.googleCalendarEvents) s.googleCalendarEvents = {};
+      return s;
+    }
+
+    // キー順に依存しない比較用文字列 (Firestoreはマップのキー順を保持しないため)
+    function kbStable(v) {
+      if (v === undefined) return 'undefined';
+      if (v === null || typeof v !== 'object') return JSON.stringify(v);
+      if (Array.isArray(v)) return '[' + v.map(kbStable).join(',') + ']';
+      return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined)
+        .map(k => JSON.stringify(k) + ':' + kbStable(v[k])).join(',') + '}';
+    }
+
+    function kbSame(a, b) {
+      return kbStable(a) === kbStable(b);
+    }
+
+    // 重複キーがあっても取りこぼさないよう、出現回数を添えたキーを付ける
+    function kbKeyedEntries(list, keyFn) {
+      const counter = new Map();
+      return (Array.isArray(list) ? list : []).map(x => {
+        const raw = String(keyFn(x));
+        const n = counter.get(raw) || 0;
+        counter.set(raw, n + 1);
+        return [raw + '#' + n, x];
+      });
+    }
+
+    // 配列の3者マージ: 手元で追加・変更・削除したものは手元を優先、それ以外はクラウドを採用
+    function kbMergeList(base, local, remote, keyFn) {
+      const b = new Map(kbKeyedEntries(base, keyFn));
+      const lEntries = kbKeyedEntries(local, keyFn);
+      const rEntries = kbKeyedEntries(remote, keyFn);
+      const l = new Map(lEntries);
+      const r = new Map(rEntries);
+      const out = [];
+      const seen = new Set();
+
+      const decide = k => {
+        const inB = b.has(k), inL = l.has(k), inR = r.has(k);
+        const localChanged = inL !== inB || (inL && !kbSame(l.get(k), b.get(k)));
+        if (localChanged) return inL ? { v: l.get(k) } : null;
+        return inR ? { v: r.get(k) } : null;
+      };
+
+      [...lEntries, ...rEntries].forEach(([k]) => {
+        if (seen.has(k)) return;
+        seen.add(k);
+        const d = decide(k);
+        if (d) out.push(d.v);
+      });
+      return out;
+    }
+
+    // オブジェクト(日付キーの予定など)の3者マージ
+    function kbMergeObject(base, local, remote) {
+      base = base || {}; local = local || {}; remote = remote || {};
+      const out = {};
+      const keys = new Set([...Object.keys(local), ...Object.keys(remote), ...Object.keys(base)]);
+      keys.forEach(k => {
+        const inB = k in base, inL = k in local, inR = k in remote;
+        const localChanged = inL !== inB || (inL && !kbSame(local[k], base[k]));
+        if (localChanged) {
+          if (inL) out[k] = local[k];
+        } else if (inR) {
+          out[k] = remote[k];
+        }
+      });
+      return out;
+    }
+
+    function kbMergeState(base, local, remote) {
+      base = base || {}; local = local || {}; remote = remote || {};
+      const out = {};
+      const keys = new Set([...Object.keys(local), ...Object.keys(remote), ...Object.keys(base)]);
+      keys.forEach(k => {
+        if (KB_KEYED_LISTS[k]) {
+          const field = KB_KEYED_LISTS[k];
+          out[k] = kbMergeList(base[k], local[k], remote[k], x => (x && typeof x === 'object') ? x[field] : x);
+        } else if (KB_STRING_LISTS.includes(k)) {
+          out[k] = kbMergeList(base[k], local[k], remote[k], x => x);
+        } else if (KB_KEYED_OBJECTS.includes(k)) {
+          out[k] = kbMergeObject(base[k], local[k], remote[k]);
+        } else {
+          const v = kbSame(local[k], base[k]) ? remote[k] : local[k];
+          if (v !== undefined) out[k] = kbClone(v);
+        }
+      });
+      return kbNormalize(out);
+    }
+
+    function kbHasLocalChanges() {
+      return kbBase !== null && !kbSame(appState, kbBase);
+    }
+
+    // 未送信の手元データ (通信失敗時に、再読み込みしても失われないよう保持)
+    function kbSavePending(uid, base, local) {
+      try {
+        localStorage.setItem(`KAKEIBO_PENDING_${uid}`, JSON.stringify({ base, local, savedAt: new Date().toISOString() }));
+      } catch (e) {
+        console.warn("未送信データの一時保存に失敗:", e);
+      }
+    }
+
+    function kbLoadPending(uid) {
+      try {
+        const raw = localStorage.getItem(`KAKEIBO_PENDING_${uid}`);
+        if (!raw) return null;
+        const p = JSON.parse(raw);
+        if (!p || !p.base || !p.local) return null;
+        return { base: kbNormalize(p.base), local: kbNormalize(p.local) };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function kbClearPending(uid) {
+      try { localStorage.removeItem(`KAKEIBO_PENDING_${uid}`); } catch (e) {}
+    }
+
+    // クラウドから届いた最新状態を、手元の未保存の変更を残したまま取り込む
+    function kbApplyRemote(remote) {
+      if (kbBase === null) kbBase = kbClone(remote);
+      const dirty = kbHasLocalChanges();
+      appState = dirty ? kbMergeState(kbBase, appState, remote) : kbNormalize(remote);
+      kbBase = kbClone(remote);
+      if (dirty && !kbSame(appState, kbBase)) saveState();
+    }
+
+    function kbScheduleRetry() {
+      if (kbRetryTimer) return;
+      kbRetryDelay = Math.min(Math.max(5000, kbRetryDelay * 2), 60000);
+      kbRetryTimer = setTimeout(() => {
+        kbRetryTimer = null;
+        if (currentUserUid && kbHasLocalChanges()) saveState();
+      }, kbRetryDelay);
+    }
+
+    function kbResetSyncState() {
+      kbBase = null;
+      kbSaveRequested = false;
+      kbLatestRemote = null;
+      kbPendingChecked = false;
+      kbRetryDelay = 0;
+      if (kbRetryTimer) { clearTimeout(kbRetryTimer); kbRetryTimer = null; }
+    }
+
+    async function kbRunSaveLoop() {
+      kbSaving = true;
+      const uid = currentUserUid;
+      try {
+        while (kbSaveRequested && uid === currentUserUid) {
+          kbSaveRequested = false;
+          document.getElementById('sync-status-indicator').textContent = '保存中...';
+
+          if (kbBase === null) kbBase = kbNormalize(defaultInitialState);
+          const localSnap = kbClone(appState);
+          const baseSnap = kbClone(kbBase);
+          kbSavePending(uid, baseSnap, localSnap);
+
+          try {
+            const ref = db.collection('users').doc(uid);
+            let written = null;
+            await db.runTransaction(async tx => {
+              const snap = await tx.get(ref);
+              const data = snap.exists ? snap.data() : null;
+              const remote = (data && data.appState) ? kbNormalize(data.appState) : kbClone(baseSnap);
+              written = kbMergeState(baseSnap, localSnap, remote);
+              tx.set(ref, {
+                username: currentUsername || 'ユーザー',
+                appState: written,
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+              }, { mergeFields: ['username', 'appState', 'updatedAt'] });
+            });
+
+            if (uid !== currentUserUid) break;
+
+            // 保存処理中に手元でさらに入力された分は残して取り込む
+            const changedDuringFlight = !kbSame(appState, localSnap);
+            appState = changedDuringFlight ? kbMergeState(localSnap, appState, written) : written;
+            kbBase = kbClone(written);
+            kbClearPending(uid);
+            localStorage.setItem(`KAKEIBO_BACKUP_${uid}`, JSON.stringify(appState));
+            document.getElementById('sync-status-indicator').textContent = 'クラウド同期完了';
+            kbRetryDelay = 0;
+            if (changedDuringFlight) kbSaveRequested = true;
+          } catch (e) {
+            console.error("Firestore保存エラー:", e);
+            document.getElementById('sync-status-indicator').textContent = '保存失敗';
+            kbScheduleRetry();
+            break;
+          }
+        }
+      } finally {
+        kbSaving = false;
+      }
+
+      // 保存中に届いた他端末の更新を取り込む
+      if (kbLatestRemote && uid === currentUserUid) {
+        const remote = kbLatestRemote;
+        kbLatestRemote = null;
+        if (!kbSame(remote, kbBase)) {
+          kbApplyRemote(remote);
+          refreshAllViews();
+        }
+      }
+    }
+
     async function saveState() {
       if (isFirebaseAvailable && currentUserUid) {
-        document.getElementById('sync-status-indicator').textContent = '保存中...';
-        try {
-          await db.collection('users').doc(currentUserUid).set({
-            username: currentUsername || 'ユーザー',
-            appState: appState,
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-          }, { merge: true });
-          localStorage.setItem(`KAKEIBO_BACKUP_${currentUserUid}`, JSON.stringify(appState));
-          document.getElementById('sync-status-indicator').textContent = 'クラウド同期完了';
-        } catch (e) {
-          console.error("Firestore保存エラー:", e);
-          document.getElementById('sync-status-indicator').textContent = '保存失敗';
-        }
+        kbSaveRequested = true;
+        if (kbSaving) return kbSavePromise;
+        kbSavePromise = kbRunSaveLoop();
+        return kbSavePromise;
       } else if (currentUserUid) {
         localStorage.setItem(`KAKEIBO_DATA_${currentUserUid}`, JSON.stringify(appState));
       }
     }
+
+    // 通信が戻ったとき・画面に戻ったときに、未送信の変更を再送する
+    window.addEventListener('online', () => {
+      if (isFirebaseAvailable && currentUserUid && kbHasLocalChanges()) saveState();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && isFirebaseAvailable && currentUserUid && kbHasLocalChanges()) saveState();
+    });
 
     function refreshAllViews() {
       initEntryForm();
